@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+# =============================================================================
+# ComfyUI setup for a RunPod Pod
+#
+#   Target: Ubuntu 24.04 / RTX Pro 6000 (Blackwell, sm_120, ~96 GB VRAM)
+#           125 GB RAM / CUDA 13.2 driver / PyTorch 2.8 already installed
+#
+# Usage (run as root inside the pod):
+#   bash ComfyUI_setup              # same as "install"
+#   bash ComfyUI_setup install      # install / repair ComfyUI (idempotent)
+#   bash ComfyUI_setup start        # start ComfyUI in the background
+#   bash ComfyUI_setup run          # start ComfyUI in the foreground
+#   bash ComfyUI_setup stop         # stop the background ComfyUI
+#   bash ComfyUI_setup status       # show whether it is running + GPU state
+#   bash ComfyUI_setup update       # git pull ComfyUI and reinstall deps
+#
+# Settings you can override with environment variables:
+#   WORKSPACE        persistent volume root            (default: /workspace)
+#   COMFY_PORT       port ComfyUI listens on           (default: 8188)
+#   COMFY_EXTRA_ARGS extra flags for main.py           (default: empty)
+#   INSTALL_MANAGER  1 = install ComfyUI-Manager       (default: 1)
+#
+# In the RunPod pod/template settings, add 8188 to "Expose HTTP Ports", then
+# open it from the pod's "Connect" menu (https://<pod-id>-8188.proxy.runpod.net).
+# =============================================================================
+set -euo pipefail
+
+WORKSPACE="${WORKSPACE:-/workspace}"
+COMFY_DIR="${WORKSPACE}/ComfyUI"
+VENV_DIR="${WORKSPACE}/venv-comfyui"
+LOG_FILE="${WORKSPACE}/comfyui.log"
+PID_FILE="${WORKSPACE}/comfyui.pid"
+CONSTRAINTS="${WORKSPACE}/.comfyui-torch-constraints.txt"
+COMFY_PORT="${COMFY_PORT:-8188}"
+COMFY_EXTRA_ARGS="${COMFY_EXTRA_ARGS:-}"
+INSTALL_MANAGER="${INSTALL_MANAGER:-1}"
+
+# Keep every cache on the persistent volume so downloads survive pod restarts.
+export HF_HOME="${WORKSPACE}/.cache/huggingface"
+export PIP_CACHE_DIR="${WORKSPACE}/.cache/pip"
+export TORCH_HOME="${WORKSPACE}/.cache/torch"
+# Reduces VRAM fragmentation when large models are swapped in and out.
+export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+export PIP_DISABLE_PIP_VERSION_CHECK=1
+
+log()  { printf '\033[1;32m[setup]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[warn]\033[0m  %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; exit 1; }
+
+# -----------------------------------------------------------------------------
+# Find the Python interpreter that already has PyTorch installed.
+# -----------------------------------------------------------------------------
+find_base_python() {
+    local py
+    for py in python3 python /usr/bin/python3 /usr/local/bin/python3 /opt/conda/bin/python; do
+        if command -v "$py" >/dev/null 2>&1 && "$py" -c "import torch" >/dev/null 2>&1; then
+            command -v "$py"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# -----------------------------------------------------------------------------
+# System packages
+# -----------------------------------------------------------------------------
+install_system_packages() {
+    log "Installing system packages (git, ffmpeg, OpenGL libs, ...)"
+    export DEBIAN_FRONTEND=noninteractive
+    local sudo=""
+    [[ $EUID -ne 0 ]] && sudo="sudo"
+    $sudo apt-get update -y
+    $sudo apt-get install -y --no-install-recommends \
+        git git-lfs wget curl aria2 ca-certificates \
+        ffmpeg libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
+        build-essential python3-dev python3-venv psmisc
+    git lfs install --skip-repo >/dev/null 2>&1 || true
+}
+
+# -----------------------------------------------------------------------------
+# Virtualenv that reuses the pre-installed PyTorch 2.8
+#   --system-site-packages lets the venv see the existing torch, while
+#   everything else ComfyUI needs goes into the venv (avoids Ubuntu 24.04's
+#   "externally-managed-environment" restriction on the system Python).
+# -----------------------------------------------------------------------------
+create_venv() {
+    local base_py
+    base_py="$(find_base_python)" || die "No Python with PyTorch found. PyTorch 2.8 is expected to be pre-installed."
+    log "Base Python with torch: ${base_py}"
+
+    if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
+        log "Creating virtualenv at ${VENV_DIR} (with system site-packages)"
+        "$base_py" -m venv --system-site-packages "$VENV_DIR"
+    fi
+    # shellcheck disable=SC1091
+    source "${VENV_DIR}/bin/activate"
+    python -m pip install -q --upgrade pip wheel setuptools
+}
+
+# -----------------------------------------------------------------------------
+# Pin torch so nothing (ComfyUI or custom nodes) silently replaces it,
+# and install torchvision/torchaudio builds that match it.
+# -----------------------------------------------------------------------------
+pin_torch() {
+    local info torch_ver cuda_ver cu_tag minor tv_ver ta_ver
+    info="$(python - <<'PY'
+import torch
+v = torch.__version__.split('+')[0]
+cuda = torch.version.cuda or ''
+print(v, cuda)
+PY
+)"
+    read -r torch_ver cuda_ver <<<"$info"
+    [[ -n "$cuda_ver" ]] || die "Installed torch ${torch_ver} is a CPU-only build."
+    cu_tag="cu${cuda_ver//./}"                  # e.g. 12.8 -> cu128
+    minor="$(cut -d. -f2 <<<"$torch_ver")"      # 2.8.x -> 8
+    tv_ver="0.$((minor + 15))"                  # torch 2.8 <-> torchvision 0.23
+    ta_ver="$(cut -d. -f1,2 <<<"$torch_ver")"   # torch 2.8 <-> torchaudio 2.8
+
+    log "Detected torch ${torch_ver} built for CUDA ${cuda_ver} (${cu_tag})"
+    echo "torch==${torch_ver}" >"$CONSTRAINTS"
+
+    local need=()
+    python -c "import torchvision" 2>/dev/null || need+=("torchvision==${tv_ver}.*")
+    python -c "import torchaudio"  2>/dev/null || need+=("torchaudio==${ta_ver}.*")
+    if ((${#need[@]})); then
+        log "Installing matching ${need[*]} from the PyTorch ${cu_tag} index"
+        pip install -c "$CONSTRAINTS" "${need[@]}" \
+            --index-url "https://download.pytorch.org/whl/${cu_tag}" \
+            --extra-index-url "https://pypi.org/simple"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# ComfyUI itself
+# -----------------------------------------------------------------------------
+install_comfyui() {
+    if [[ -d "${COMFY_DIR}/.git" ]]; then
+        log "ComfyUI already cloned at ${COMFY_DIR}"
+    else
+        log "Cloning ComfyUI into ${COMFY_DIR}"
+        git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
+    fi
+
+    log "Installing ComfyUI requirements (torch stays pinned)"
+    pip install -c "$CONSTRAINTS" -r "${COMFY_DIR}/requirements.txt"
+}
+
+install_manager() {
+    [[ "$INSTALL_MANAGER" == "1" ]] || return 0
+    if [[ -f "${COMFY_DIR}/manager_requirements.txt" ]]; then
+        # Newer ComfyUI ships the Manager as a pip package (enabled with --enable-manager).
+        log "Installing ComfyUI-Manager (pip package)"
+        pip install -c "$CONSTRAINTS" -r "${COMFY_DIR}/manager_requirements.txt"
+    else
+        local dir="${COMFY_DIR}/custom_nodes/ComfyUI-Manager"
+        if [[ ! -d "$dir/.git" ]]; then
+            log "Cloning ComfyUI-Manager into custom_nodes"
+            git clone --depth 1 https://github.com/ltdrdata/ComfyUI-Manager.git "$dir"
+        fi
+        pip install -c "$CONSTRAINTS" -r "${dir}/requirements.txt"
+    fi
+}
+
+# Install requirements of any custom nodes already on the volume (e.g. after
+# the container disk was reset but /workspace was kept).
+install_custom_node_requirements() {
+    local req
+    shopt -s nullglob
+    for req in "${COMFY_DIR}"/custom_nodes/*/requirements.txt; do
+        log "Installing requirements for $(basename "$(dirname "$req")")"
+        pip install -c "$CONSTRAINTS" -r "$req" || warn "Failed: ${req} (continuing)"
+    done
+    shopt -u nullglob
+}
+
+create_model_dirs() {
+    local d
+    for d in checkpoints diffusion_models unet text_encoders clip clip_vision vae \
+             loras controlnet upscale_models embeddings style_models ipadapter; do
+        mkdir -p "${COMFY_DIR}/models/${d}"
+    done
+    mkdir -p "${COMFY_DIR}/input" "${COMFY_DIR}/output"
+}
+
+# -----------------------------------------------------------------------------
+# Sanity check: GPU visible, Blackwell (sm_120) supported by this torch build
+# -----------------------------------------------------------------------------
+verify_gpu() {
+    log "Verifying PyTorch / GPU"
+    python - <<'PY'
+import sys, torch
+print(f"  torch          : {torch.__version__} (CUDA {torch.version.cuda})")
+if not torch.cuda.is_available():
+    sys.exit("  CUDA is NOT available to PyTorch - check the pod's GPU / driver.")
+p = torch.cuda.get_device_properties(0)
+print(f"  GPU            : {p.name}")
+print(f"  VRAM           : {p.total_memory / 1024**3:.1f} GiB")
+print(f"  compute cap.   : sm_{p.major}{p.minor}")
+archs = torch.cuda.get_arch_list()
+print(f"  torch archs    : {' '.join(archs)}")
+if (p.major, p.minor) >= (12, 0) and not any(a.startswith("sm_12") for a in archs):
+    sys.exit("  This torch build has no sm_120 kernels; Blackwell needs a cu128+ build.")
+x = torch.randn(1024, 1024, device="cuda", dtype=torch.bfloat16)
+torch.cuda.synchronize(); (x @ x).sum().item()
+print("  test matmul    : OK")
+PY
+}
+
+# -----------------------------------------------------------------------------
+# Launch
+#   --highvram : keep models resident in VRAM (plenty of room on 96 GB)
+#   RAM (125 GB) is large enough for ComfyUI's default model caching.
+# -----------------------------------------------------------------------------
+comfy_cmd() {
+    local args=(main.py --listen 0.0.0.0 --port "$COMFY_PORT" --highvram --preview-method auto)
+    if [[ -f "${COMFY_DIR}/manager_requirements.txt" && "$INSTALL_MANAGER" == "1" ]]; then
+        args+=(--enable-manager)
+    fi
+    # shellcheck disable=SC2206
+    [[ -n "$COMFY_EXTRA_ARGS" ]] && args+=($COMFY_EXTRA_ARGS)
+    printf '%s\n' "${args[@]}"
+}
+
+is_running() {
+    [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null
+}
+
+activate_or_die() {
+    [[ -x "${VENV_DIR}/bin/python" && -f "${COMFY_DIR}/main.py" ]] \
+        || die "ComfyUI is not installed. Run: bash $0 install"
+    # shellcheck disable=SC1091
+    source "${VENV_DIR}/bin/activate"
+}
+
+cmd_start() {
+    activate_or_die
+    if is_running; then
+        log "ComfyUI is already running (PID $(cat "$PID_FILE"))"; return 0
+    fi
+    mapfile -t args < <(comfy_cmd)
+    log "Starting ComfyUI in the background: python ${args[*]}"
+    cd "$COMFY_DIR"
+    nohup python "${args[@]}" >>"$LOG_FILE" 2>&1 &
+    echo $! >"$PID_FILE"
+    log "PID $(cat "$PID_FILE"), log: ${LOG_FILE}"
+    log "Open via RunPod Connect -> HTTP port ${COMFY_PORT}"
+    [[ -n "${RUNPOD_POD_ID:-}" ]] && log "URL: https://${RUNPOD_POD_ID}-${COMFY_PORT}.proxy.runpod.net"
+    return 0
+}
+
+cmd_run() {
+    activate_or_die
+    mapfile -t args < <(comfy_cmd)
+    cd "$COMFY_DIR"
+    exec python "${args[@]}"
+}
+
+cmd_stop() {
+    if is_running; then
+        kill "$(cat "$PID_FILE")" && log "Stopped ComfyUI (PID $(cat "$PID_FILE"))"
+    else
+        log "ComfyUI is not running"
+    fi
+    rm -f "$PID_FILE"
+}
+
+cmd_status() {
+    if is_running; then log "ComfyUI running (PID $(cat "$PID_FILE")), port ${COMFY_PORT}"
+    else log "ComfyUI not running"; fi
+    command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv
+}
+
+cmd_install() {
+    mkdir -p "$WORKSPACE"
+    install_system_packages
+    create_venv
+    pin_torch
+    install_comfyui
+    install_manager
+    install_custom_node_requirements
+    create_model_dirs
+    verify_gpu
+    log "Done. Start ComfyUI with:  bash $0 start"
+}
+
+cmd_update() {
+    activate_or_die
+    [[ -f "$CONSTRAINTS" ]] || pin_torch
+    log "Updating ComfyUI"
+    git -C "$COMFY_DIR" pull --ff-only
+    install_comfyui
+    install_manager
+    log "Updated. Restart with: bash $0 stop && bash $0 start"
+}
+
+case "${1:-install}" in
+    install) cmd_install ;;
+    start)   cmd_start ;;
+    run)     cmd_run ;;
+    stop)    cmd_stop ;;
+    status)  cmd_status ;;
+    update)  cmd_update ;;
+    *) die "Unknown command '$1' (use: install | start | run | stop | status | update)" ;;
+esac
